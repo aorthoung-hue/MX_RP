@@ -3,6 +3,7 @@ import io
 import os
 import re
 import json
+import traceback
 from datetime import datetime
 import pandas as pd
 import gspread
@@ -17,8 +18,12 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
 
-TARGET_CHAT_ID = -1003922249484
-TARGET_THREAD_ID = 1
+# Environment variable မှ ယူရန် (မထည့်ထားပါက default တန်ဖိုး သုံးမည်)
+_chat_id_env = os.environ.get("TARGET_CHAT_ID", "-1003922249484").strip()
+TARGET_CHAT_ID = int(_chat_id_env) if _chat_id_env else None
+
+_thread_id_env = os.environ.get("TARGET_THREAD_ID", "").strip()
+TARGET_THREAD_ID = int(_thread_id_env) if _thread_id_env else None
 
 SKIP_SHEETS = {"don't delete", "total jobs", "summary", "9", "10", "template", "config", "sheet1", "sheet2"}
 DATA_START_ROW = 6
@@ -31,6 +36,11 @@ SCOPES = [
 
 PORT = int(os.environ.get("PORT", 10000))
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
+
+
+def log(msg: str):
+    """Render Logs ထဲတွင် ချက်ချင်းပေါ်စေရန် flush=True ဖြင့် ထုတ်ပေးသည်"""
+    print(msg, flush=True)
 
 
 # ==================== Google Sheets ချိတ်ဆက်မှု ====================
@@ -74,23 +84,19 @@ def parse_day(date_val):
     if date_val is None or str(date_val).strip() == "":
         return None
 
-    # int/float ဖြစ်နေရင် (ဥပမာ 1, 2, 15)
     if isinstance(date_val, (int, float)):
         try:
             return int(float(date_val))
         except Exception:
             return None
 
-    # String ဖြစ်နေရင်
     s = str(date_val).strip()
 
-    # ရိုးရိုး ကိန်းဂဏန်း ဖြစ်နေရင် (ဥပမာ "1", "2", "15")
     try:
         return int(float(s))
     except ValueError:
         pass
 
-    # ရက်စွဲ string ဖြစ်နေရင် (ဥပမာ "2024-01-15", "15/01/2024")
     try:
         dt = pd.to_datetime(s, errors="coerce")
         if pd.notna(dt):
@@ -199,9 +205,8 @@ def rebuild_summary_sheet(sh):
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
-    print(f"[DEBUG] Engineer sheets: {eng_sheets}")
+    log(f"[DEBUG] Engineer sheets: {eng_sheets}")
 
-    # Summary sheet ဖျက်
     try:
         summary_ws = sh.worksheet("Summary")
         sh.del_worksheet(summary_ws)
@@ -221,7 +226,7 @@ def rebuild_summary_sheet(sh):
     })
 
     if not eng_sheets:
-        print("[DEBUG] No engineer sheets found")
+        log("[DEBUG] No engineer sheets found")
         return
 
     all_data_rows = []
@@ -230,18 +235,16 @@ def rebuild_summary_sheet(sh):
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
-        print(f"[DEBUG] Sheet: {eng_name}, total rows: {len(all_vals)}")
+        log(f"[DEBUG] Sheet: {eng_name}, total rows: {len(all_vals)}")
 
-        # ဒီ sheet ထဲက လ တွေကို ရှာ
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
 
-        print(f"[DEBUG] Months in {eng_name}: {months_in_sheet}")
+        log(f"[DEBUG] Months in {eng_name}: {months_in_sheet}")
 
-        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
             total = 0
@@ -266,17 +269,14 @@ def rebuild_summary_sheet(sh):
             row_data.append(total)
             all_data_rows.append(row_data)
 
-        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
         all_data_rows.append([])
         all_data_rows.append([])
 
-    # ဒေတာ ရေး
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
-        print(f"[DEBUG] Summary written: {len(all_data_rows)} rows")
+        log(f"[DEBUG] Summary written: {len(all_data_rows)} rows")
 
-    # Column width — မှန်ကန်တဲ့ နေရာမှာ ထား
     set_column_width(summary_ws, 'A', 160)
     set_column_width(summary_ws, 'B', 90)
     for i in range(3, 34):
@@ -319,7 +319,7 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
         for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val in extracted:
             norm_job = normalize_job_no(job_str)
             if norm_job and norm_job in seen_jobs:
-                print(f"[SKIP] sheet={clean_name} job='{job_str}' norm='{norm_job}' already exists")
+                log(f"[SKIP] sheet={clean_name} job='{job_str}' norm='{norm_job}' already exists")
                 skipped_total += 1
                 continue
             seq_no = next_r - DATA_START_ROW + 1
@@ -332,8 +332,9 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
             added_total += 1
 
         if rows_to_write:
-            end_row = DATA_START_ROW + len(rows_to_write) - 1
-            ws_t.update(values=rows_to_write, range_name=f"A{DATA_START_ROW}:I{end_row}")
+            end_row = next_r - 1
+            start_row = end_row - len(rows_to_write) + 1
+            ws_t.update(values=rows_to_write, range_name=f"A{start_row}:I{end_row}")
             tag = " [New Sheet]" if is_new_sheet else ""
             updated_sheets.append(f"{clean_name} (+{added_sheet}){tag}")
 
@@ -347,40 +348,69 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     }
 
 
-# ==================== Telegram handler ====================
+# ==================== Telegram handlers ====================
 async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    if msg:
-        doc_name = msg.document.file_name if msg.document else None
-        print(f"[DEBUG] chat_id={msg.chat_id} thread_id={msg.message_thread_id} file={doc_name}")
+    if not msg:
+        return
+
+    doc = msg.document
+    doc_name = doc.file_name if doc else None
+    log(f"[DEBUG] Incoming doc: chat_id={msg.chat_id} thread_id={msg.message_thread_id} file={doc_name}")
 
     if not is_allowed_chat(update):
-        print("[DEBUG] is_allowed_chat failed — ignoring")
+        log(f"[DEBUG] Ignored: expected chat_id={TARGET_CHAT_ID}, thread_id={TARGET_THREAD_ID}")
         return
 
-    doc = msg.document if msg else None
-    if not doc or not (doc.file_name or "").lower().endswith((".xlsx", ".xls")):
-        print("[DEBUG] not an Excel document — ignoring")
+    if not doc or not (doc_name or "").lower().endswith((".xlsx", ".xls")):
+        log("[DEBUG] Ignored: not an Excel document")
         return
 
-    tg_file = await context.bot.get_file(doc.file_id)
+    log(f"[DEBUG] Attempting get_file: bot_id={context.bot.id} file_id={doc.file_id} size={doc.file_size}")
+
+    tg_file = None
+    for attempt in range(3):
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            break
+        except Exception as exc:
+            log(f"[ERROR] get_file attempt {attempt + 1}/3 failed: {exc}")
+            if attempt < 2:
+                await asyncio.sleep(1.5)
+
+    if not tg_file:
+        log(f"[ERROR] Giving up on file_id={doc.file_id} after 3 attempts.")
+        return
+
     buf = io.BytesIO()
-    await tg_file.download_to_memory(out=buf)
+    try:
+        await tg_file.download_to_memory(out=buf)
+    except Exception as exc:
+        log(f"[ERROR] download_to_memory failed: {exc}")
+        traceback.print_exc()
+        return
+
     raw_bytes = buf.getvalue()
 
     async with EXCEL_LOCK:
         try:
             result = await asyncio.to_thread(merge_excel_bytes_into_total, raw_bytes)
         except Exception as exc:
-            print(f"[ERROR] merge failed: {exc}")
-            await msg.reply_text(f"❌ အမှား: `{exc}`", parse_mode="Markdown")
+            log(f"[ERROR] merge_excel_bytes_into_total failed: {exc}")
+            traceback.print_exc()
             return
 
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
-        f"🫶 ေကျးဇူးပါ။\n"
+        f"🫶 ကျေးဇူးပါ။\n"
         f"   အင်ဂျင်နီယာ: {sheets_summary}"
     )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Unhandled error များကို Render Logs ထဲတွင်သာ ထုတ်ပြမည်"""
+    log(f"[ERROR] Exception while handling update: {context.error}")
+    traceback.print_exception(type(context.error), context.error, context.error.__traceback__)
 
 
 # ==================== aiohttp handlers ====================
@@ -395,29 +425,32 @@ async def webhook_handler(request):
         await application.update_queue.put(update)
         return web.Response(text="OK", status=200)
     except Exception as exc:
-        print(f"[ERROR] webhook handler: {exc}")
+        log(f"[ERROR] webhook handler: {exc}")
+        traceback.print_exc()
         return web.Response(text="Error", status=500)
 
 
 # ==================== ပင်မ ====================
 application = None
 
+
 async def main():
     global application
 
+    log(f"[INFO] Starting bot with TARGET_CHAT_ID={TARGET_CHAT_ID}, TARGET_THREAD_ID={TARGET_THREAD_ID}")
+
+    application = ApplicationBuilder().token(BOT_TOKEN).build()
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+    application.add_error_handler(error_handler)
+
     if not WEBHOOK_URL:
-        print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
-        application = ApplicationBuilder().token(BOT_TOKEN).build()
-        application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+        log("[INFO] Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
         await application.run_polling()
         return
 
-    print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
-    application = ApplicationBuilder().token(BOT_TOKEN).build()
-    application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
-
+    log(f"[INFO] Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
     await application.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook")
-    print(f"Webhook set to: {WEBHOOK_URL}/webhook")
+    log(f"[INFO] Webhook set to: {WEBHOOK_URL}/webhook")
 
     aio_app = web.Application()
     aio_app.router.add_get("/", health_handler)
@@ -428,7 +461,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"HTTP server running on 0.0.0.0:{PORT}")
+    log(f"[INFO] HTTP server running on 0.0.0.0:{PORT}")
 
     async with application:
         await application.start()
