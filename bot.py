@@ -379,7 +379,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"🫶 ေကျးဇူးပါ။\n"
-        f"• အင်ဂျင်နီယာ: {sheets_summary}"
+        f"   အင်ဂျင်နီယာ: {sheets_summary}"
     )
 
 
