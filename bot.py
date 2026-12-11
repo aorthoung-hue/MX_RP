@@ -7,10 +7,10 @@ from datetime import datetime
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
+from gspread_formatting import set_column_width
 from aiohttp import web
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
-from gspread_formatting import set_column_width
 
 # ==================== ပတ်ဝန်းကျင် ကိန်းရှင်များ ====================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -61,13 +61,44 @@ def clean_sheet_title(name: str) -> str:
 
 
 def normalize_job_no(value) -> str:
-    """Job နံပါတ်ကို နှိုင်းယှဉ်နိုင်တဲ့ ပုံစံသို့ ပြောင်း"""
     if value is None:
         return ""
     s = str(value).strip()
     if s.endswith(".0"):
         s = s[:-2]
     return s.upper()
+
+
+def parse_day(date_val):
+    """ရက်စွဲကနေ ရက်ကို ခိုင်မာစွာ ထုတ်ယူပါ"""
+    if date_val is None or str(date_val).strip() == "":
+        return None
+
+    # int/float ဖြစ်နေရင် (ဥပမာ 1, 2, 15)
+    if isinstance(date_val, (int, float)):
+        try:
+            return int(float(date_val))
+        except Exception:
+            return None
+
+    # String ဖြစ်နေရင်
+    s = str(date_val).strip()
+
+    # ရိုးရိုး ကိန်းဂဏန်း ဖြစ်နေရင် (ဥပမာ "1", "2", "15")
+    try:
+        return int(float(s))
+    except ValueError:
+        pass
+
+    # ရက်စွဲ string ဖြစ်နေရင် (ဥပမာ "2024-01-15", "15/01/2024")
+    try:
+        dt = pd.to_datetime(s, errors="coerce")
+        if pd.notna(dt):
+            return dt.day
+    except Exception:
+        pass
+
+    return None
 
 
 def find_next_row(ws) -> int:
@@ -164,9 +195,13 @@ def col_letter(n: int) -> str:
 
 
 def rebuild_summary_sheet(sh):
+    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
+    print(f"[DEBUG] Engineer sheets: {eng_sheets}")
+
+    # Summary sheet ဖျက်
     try:
         summary_ws = sh.worksheet("Summary")
         sh.del_worksheet(summary_ws)
@@ -186,6 +221,7 @@ def rebuild_summary_sheet(sh):
     })
 
     if not eng_sheets:
+        print("[DEBUG] No engineer sheets found")
         return
 
     all_data_rows = []
@@ -194,12 +230,18 @@ def rebuild_summary_sheet(sh):
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
+        print(f"[DEBUG] Sheet: {eng_name}, total rows: {len(all_vals)}")
+
+        # ဒီ sheet ထဲက လ တွေကို ရှာ
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
 
+        print(f"[DEBUG] Months in {eng_name}: {months_in_sheet}")
+
+        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
             total = 0
@@ -213,17 +255,7 @@ def rebuild_summary_sheet(sh):
                     m = str(row[1]).strip().upper() if len(row) > 1 and row[1] else ""
                     date_val = row[2] if len(row) > 2 else ""
 
-                    day_num = None
-                    if date_val:
-                        try:
-                            if isinstance(date_val, str):
-                                dt = pd.to_datetime(date_val, errors="coerce")
-                                if pd.notna(dt):
-                                    day_num = dt.day
-                            else:
-                                day_num = int(float(date_val))
-                        except Exception:
-                            pass
+                    day_num = parse_day(date_val)
 
                     if m == month and day_num == d:
                         cnt += 1
@@ -234,13 +266,25 @@ def rebuild_summary_sheet(sh):
             row_data.append(total)
             all_data_rows.append(row_data)
 
+        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
         all_data_rows.append([])
         all_data_rows.append([])
 
+    # ဒေတာ ရေး
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
-  
+        print(f"[DEBUG] Summary written: {len(all_data_rows)} rows")
+
+    # Column width — မှန်ကန်တဲ့ နေရာမှာ ထား
+    set_column_width(summary_ws, 'A', 160)
+    set_column_width(summary_ws, 'B', 90)
+    for i in range(3, 34):
+        letter = col_letter(i)
+        set_column_width(summary_ws, letter, 40)
+    set_column_width(summary_ws, 'AH', 90)
+
+
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     xl = pd.ExcelFile(io.BytesIO(raw_bytes))
     gc = get_gspread_client()
@@ -343,12 +387,10 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
 
 # ==================== aiohttp handlers ====================
 async def health_handler(request):
-    """UptimeRobot အတွက် ကျန်းမာရေးစစ်ဆေးမှု လမ်းကြောင်း"""
     return web.Response(text="OK", status=200)
 
 
 async def webhook_handler(request):
-    """Telegram က ပို့တဲ့ update တွေကို လက်ခံပါ"""
     try:
         data = await request.json()
         update = Update.de_json(data, application.bot)
@@ -366,23 +408,19 @@ async def main():
     global application
 
     if not WEBHOOK_URL:
-        # Webhook URL မရှိရင် polling mode ကို သုံး
         print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
         application = ApplicationBuilder().token(BOT_TOKEN).build()
         application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
         await application.run_polling()
         return
 
-    # Webhook mode
     print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
     application = ApplicationBuilder().token(BOT_TOKEN).build()
     application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
 
-    # Telegram webhook သတ်မှတ်
     await application.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook")
     print(f"Webhook set to: {WEBHOOK_URL}/webhook")
 
-    # aiohttp app တည်ဆောက်
     aio_app = web.Application()
     aio_app.router.add_get("/", health_handler)
     aio_app.router.add_get("/health", health_handler)
@@ -394,10 +432,9 @@ async def main():
     await site.start()
     print(f"HTTP server running on 0.0.0.0:{PORT}")
 
-    # PTB application ကို စတင်
     async with application:
         await application.start()
-        await asyncio.Event().wait()  # ထာဝရ run
+        await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
