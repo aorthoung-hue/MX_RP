@@ -1,0 +1,22 @@
+# လျှို့ဝှက်ချက်ဖိုင်များ
+.env
+credentials.json
+*.json
+!requirements.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+env/
+
+# ဒေသတွင်းဖိုင်များ
+received_backups/
+Total report file.xlsx
+*.xlsx
+*.xls
+
+# OS ဖိုင်များ
+.DS_Store
+Thumbs.db
