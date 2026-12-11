@@ -1,5 +1,5 @@
-python-telegram-bot
 gspread
 google-auth
 pandas
 openpyxl
+python-telegram-bot[webhooks]
