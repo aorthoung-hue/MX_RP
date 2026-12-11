@@ -10,7 +10,7 @@ from google.oauth2.service_account import Credentials
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
 
-# ==================== Environment Variables ====================
+# ==================== ပတ်ဝန်းကျင် ကိန်းရှင်များ ====================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
@@ -28,10 +28,9 @@ SCOPES = [
 ]
 
 PORT = int(os.environ.get("PORT", 10000))
-# Fix: strip trailing slashes to avoid path duplication
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 
-# ==================== Google Sheets Connection ====================
+# ==================== Google Sheets ချိတ်ဆက်မှု ====================
 def get_gspread_client():
     if GOOGLE_CREDENTIALS:
         creds_dict = json.loads(GOOGLE_CREDENTIALS)
@@ -41,7 +40,7 @@ def get_gspread_client():
     return gspread.authorize(creds)
 
 
-# ==================== Helper Functions ====================
+# ==================== အထောက်အကူ function များ ====================
 def is_allowed_chat(update: Update) -> bool:
     msg = update.effective_message
     if not msg:
@@ -58,6 +57,16 @@ def clean_sheet_title(name: str) -> str:
     return cleaned[:31]
 
 
+def normalize_job_no(value) -> str:
+    """Job နံပါတ်ကို နှိုင်းယှဉ်နိုင်တဲ့ ပုံစံသို့ ပြောင်း (နေရာလွတ်ဖြတ်၊ .0 ဖြတ်၊ case မပါ)"""
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s.upper()
+
+
 def find_next_row(ws) -> int:
     all_vals = ws.get_all_values()
     last_used = DATA_START_ROW - 1
@@ -71,12 +80,13 @@ def find_next_row(ws) -> int:
 
 
 def existing_job_nos(ws) -> set:
+    """စာရွက်ထဲက job နံပါတ်အားလုံးကို normalize လုပ်ပြီး set အနေနဲ့ ပြန်"""
     jobs = set()
     all_vals = ws.get_all_values()
     for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
         row = all_vals[idx]
         if len(row) > 3 and row[3] is not None:
-            val = str(row[3]).strip()
+            val = normalize_job_no(row[3])
             if val:
                 jobs.add(val)
     return jobs
@@ -143,11 +153,21 @@ def ensure_engineer_sheet(sh, eng_name: str):
         return ws
 
 
+def col_letter(n: int) -> str:
+    """1 -> A, 26 -> Z, 27 -> AA ... (ယုံကြည်စိတ်ချရသော ကော်လံအက္ခရာ တွက်နည်း)"""
+    result = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        result = chr(65 + rem) + result
+    return result
+
+
 def rebuild_summary_sheet(sh):
-    """Rebuild the Summary sheet, splitting rows by each month"""
+    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
+    # Summary sheet ဖျက်
     try:
         summary_ws = sh.worksheet("Summary")
         sh.del_worksheet(summary_ws)
@@ -157,9 +177,11 @@ def rebuild_summary_sheet(sh):
     summary_ws = sh.add_worksheet(title="Summary", rows=2000, cols=35, index=0)
 
     days = list(range(1, 32))
+    # Header row
     header_row = ["Engineer Name", "Month"] + [str(d) for d in days] + ["Total Jobs"]
     summary_ws.update(values=[header_row], range_name="A1:AH1")
 
+    # Style header
     summary_ws.format("A1:AH1", {
         "backgroundColor": {"red": 0.118, "green": 0.227, "blue": 0.373},
         "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True, "fontSize": 10},
@@ -175,12 +197,14 @@ def rebuild_summary_sheet(sh):
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
+        # ဒီ sheet ထဲက လ တွေကို ရှာ
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
 
+        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
             total = 0
@@ -215,19 +239,22 @@ def rebuild_summary_sheet(sh):
             row_data.append(total)
             all_data_rows.append(row_data)
 
+        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
         all_data_rows.append([])
         all_data_rows.append([])
 
+    # ဒေတာ ရေး
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
 
-    summary_ws.format("A:A", {"columnWidth": 160})
-    summary_ws.format("B:B", {"columnWidth": 90})
-    for i in range(3, 34):
-        col_letter = chr(64 + i) if i <= 26 else 'A' + chr(64 + i - 26)
-        summary_ws.format(f"{col_letter}:{col_letter}", {"columnWidth": 40})
-    summary_ws.format("AH:AH", {"columnWidth": 90})
+    # Column width — မှန်ကန်တဲ့ အကွက်အမည် pixelSize ကို သုံး
+    summary_ws.format("A:A", {"pixelSize": 160})
+    summary_ws.format("B:B", {"pixelSize": 90})
+    for i in range(3, 34):  # C မှ AH အထိ
+        letter = col_letter(i)
+        summary_ws.format(f"{letter}:{letter}", {"pixelSize": 40})
+    summary_ws.format("AH:AH", {"pixelSize": 90})
 
 
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
@@ -262,14 +289,17 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
 
         rows_to_write = []
         for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val in extracted:
-            if job_str and job_str in seen_jobs:
+            norm_job = normalize_job_no(job_str)
+            if norm_job and norm_job in seen_jobs:
+                # Debug: ဘာကြောင့် ထပ်နေတယ်လို့ ဆုံးဖြတ်လဲ ကြည့်ရန်
+                print(f"[SKIP] sheet={clean_name} job='{job_str}' norm='{norm_job}' already exists")
                 skipped_total += 1
                 continue
             seq_no = next_r - DATA_START_ROW + 1
             row = [seq_no, month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val]
             rows_to_write.append(row)
-            if job_str:
-                seen_jobs.add(job_str)
+            if norm_job:
+                seen_jobs.add(norm_job)
             next_r += 1
             added_sheet += 1
             added_total += 1
@@ -290,13 +320,20 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     }
 
 
-# ==================== Telegram Handler ====================
+# ==================== Telegram handler ====================
 async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_allowed_chat(update):
-        return
     msg = update.effective_message
+    if msg:
+        doc_name = msg.document.file_name if msg.document else None
+        print(f"[DEBUG] chat_id={msg.chat_id} thread_id={msg.message_thread_id} file={doc_name}")
+
+    if not is_allowed_chat(update):
+        print("[DEBUG] is_allowed_chat failed — ignoring")
+        return
+
     doc = msg.document if msg else None
     if not doc or not (doc.file_name or "").lower().endswith((".xlsx", ".xls")):
+        print("[DEBUG] not an Excel document — ignoring")
         return
 
     tg_file = await context.bot.get_file(doc.file_id)
@@ -308,33 +345,32 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             result = await asyncio.to_thread(merge_excel_bytes_into_total, raw_bytes)
         except Exception as exc:
-            await msg.reply_text(f"❌ Error: `{exc}`", parse_mode="Markdown")
+            print(f"[ERROR] merge failed: {exc}")
+            await msg.reply_text(f"❌ အမှား: `{exc}`", parse_mode="Markdown")
             return
 
-    sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "None"
+    sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
-        f"✅ Merge complete.\n"
-        f"• Rows added: {result['added_rows']}\n"
-        f"• Skipped duplicates: {result['skipped_duplicates']}\n"
-        f"• Engineers: {sheets_summary}"
+        f"✅ ပေါင်းစည်းပြီးပါပြီ။\n"
+        f"• ထည့်သွင်းသည့် အရေအတွက်: {result['added_rows']}\n"
+        f"• ထပ်တူကျ၍ ကျော်သွားသည်: {result['skipped_duplicates']}\n"
+        f"• အင်ဂျင်နီယာများ: {sheets_summary}"
     )
 
 
-# ==================== Main ====================
+# ==================== ပင်မ ====================
 if __name__ == "__main__":
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
 
     if WEBHOOK_URL:
-        print(f"Bot starting in Webhook mode: {WEBHOOK_URL}")
-        # Key fix: url_path and webhook_url path must match exactly
+        print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
             url_path="webhook",
             webhook_url=f"{WEBHOOK_URL}/webhook",
-            drop_pending_updates=True,  # Optional: clear backlog updates on restart
         )
     else:
-        print("Bot starting in Polling mode...")
+        print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
         app.run_polling()
