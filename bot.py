@@ -7,6 +7,7 @@ from datetime import datetime
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
+from aiohttp import web
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
 
@@ -29,6 +30,7 @@ SCOPES = [
 
 PORT = int(os.environ.get("PORT", 10000))
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
+
 
 # ==================== Google Sheets ချိတ်ဆက်မှု ====================
 def get_gspread_client():
@@ -58,7 +60,7 @@ def clean_sheet_title(name: str) -> str:
 
 
 def normalize_job_no(value) -> str:
-    """Job နံပါတ်ကို နှိုင်းယှဉ်နိုင်တဲ့ ပုံစံသို့ ပြောင်း (နေရာလွတ်ဖြတ်၊ .0 ဖြတ်၊ case မပါ)"""
+    """Job နံပါတ်ကို နှိုင်းယှဉ်နိုင်တဲ့ ပုံစံသို့ ပြောင်း"""
     if value is None:
         return ""
     s = str(value).strip()
@@ -80,7 +82,6 @@ def find_next_row(ws) -> int:
 
 
 def existing_job_nos(ws) -> set:
-    """စာရွက်ထဲက job နံပါတ်အားလုံးကို normalize လုပ်ပြီး set အနေနဲ့ ပြန်"""
     jobs = set()
     all_vals = ws.get_all_values()
     for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
@@ -154,7 +155,6 @@ def ensure_engineer_sheet(sh, eng_name: str):
 
 
 def col_letter(n: int) -> str:
-    """1 -> A, 26 -> Z, 27 -> AA ... (ယုံကြည်စိတ်ချရသော ကော်လံအက္ခရာ တွက်နည်း)"""
     result = ""
     while n > 0:
         n, rem = divmod(n - 1, 26)
@@ -163,11 +163,9 @@ def col_letter(n: int) -> str:
 
 
 def rebuild_summary_sheet(sh):
-    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
-    # Summary sheet ဖျက်
     try:
         summary_ws = sh.worksheet("Summary")
         sh.del_worksheet(summary_ws)
@@ -177,11 +175,9 @@ def rebuild_summary_sheet(sh):
     summary_ws = sh.add_worksheet(title="Summary", rows=2000, cols=35, index=0)
 
     days = list(range(1, 32))
-    # Header row
     header_row = ["Engineer Name", "Month"] + [str(d) for d in days] + ["Total Jobs"]
     summary_ws.update(values=[header_row], range_name="A1:AH1")
 
-    # Style header
     summary_ws.format("A1:AH1", {
         "backgroundColor": {"red": 0.118, "green": 0.227, "blue": 0.373},
         "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True, "fontSize": 10},
@@ -197,14 +193,12 @@ def rebuild_summary_sheet(sh):
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
-        # ဒီ sheet ထဲက လ တွေကို ရှာ
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
 
-        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
             total = 0
@@ -239,19 +233,16 @@ def rebuild_summary_sheet(sh):
             row_data.append(total)
             all_data_rows.append(row_data)
 
-        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
         all_data_rows.append([])
         all_data_rows.append([])
 
-    # ဒေတာ ရေး
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
 
-    # Column width — မှန်ကန်တဲ့ အကွက်အမည် pixelSize ကို သုံး
     summary_ws.format("A:A", {"pixelSize": 160})
     summary_ws.format("B:B", {"pixelSize": 90})
-    for i in range(3, 34):  # C မှ AH အထိ
+    for i in range(3, 34):
         letter = col_letter(i)
         summary_ws.format(f"{letter}:{letter}", {"pixelSize": 40})
     summary_ws.format("AH:AH", {"pixelSize": 90})
@@ -291,7 +282,6 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
         for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val in extracted:
             norm_job = normalize_job_no(job_str)
             if norm_job and norm_job in seen_jobs:
-                # Debug: ဘာကြောင့် ထပ်နေတယ်လို့ ဆုံးဖြတ်လဲ ကြည့်ရန်
                 print(f"[SKIP] sheet={clean_name} job='{job_str}' norm='{norm_job}' already exists")
                 skipped_total += 1
                 continue
@@ -358,19 +348,64 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
 
-# ==================== ပင်မ ====================
-if __name__ == "__main__":
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+# ==================== aiohttp handlers ====================
+async def health_handler(request):
+    """UptimeRobot အတွက် ကျန်းမာရေးစစ်ဆေးမှု လမ်းကြောင်း"""
+    return web.Response(text="OK", status=200)
 
-    if WEBHOOK_URL:
-        print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=PORT,
-            url_path="webhook",
-            webhook_url=f"{WEBHOOK_URL}/webhook",
-        )
-    else:
+
+async def webhook_handler(request):
+    """Telegram က ပို့တဲ့ update တွေကို လက်ခံပါ"""
+    try:
+        data = await request.json()
+        update = Update.de_json(data, application.bot)
+        await application.update_queue.put(update)
+        return web.Response(text="OK", status=200)
+    except Exception as exc:
+        print(f"[ERROR] webhook handler: {exc}")
+        return web.Response(text="Error", status=500)
+
+
+# ==================== ပင်မ ====================
+application = None
+
+async def main():
+    global application
+
+    if not WEBHOOK_URL:
+        # Webhook URL မရှိရင် polling mode ကို သုံး
         print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
-        app.run_polling()
+        application = ApplicationBuilder().token(BOT_TOKEN).build()
+        application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+        await application.run_polling()
+        return
+
+    # Webhook mode
+    print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
+    application = ApplicationBuilder().token(BOT_TOKEN).build()
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+
+    # Telegram webhook သတ်မှတ်
+    await application.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook")
+    print(f"Webhook set to: {WEBHOOK_URL}/webhook")
+
+    # aiohttp app တည်ဆောက်
+    aio_app = web.Application()
+    aio_app.router.add_get("/", health_handler)
+    aio_app.router.add_get("/health", health_handler)
+    aio_app.router.add_post("/webhook", webhook_handler)
+
+    runner = web.AppRunner(aio_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"HTTP server running on 0.0.0.0:{PORT}")
+
+    # PTB application ကို စတင်
+    async with application:
+        await application.start()
+        await asyncio.Event().wait()  # ထာဝရ run
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
