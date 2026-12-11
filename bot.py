@@ -19,10 +19,10 @@ SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
 
 # Environment variable မှ ယူရန် (မထည့်ထားပါက default တန်ဖိုး သုံးမည်)
-_chat_id_env = os.environ.get("TARGET_CHAT_ID", "-1004424706597").strip()
+_chat_id_env = os.environ.get("TARGET_CHAT_ID", "").strip()
 TARGET_CHAT_ID = int(_chat_id_env) if _chat_id_env else None
 
-_thread_id_env = os.environ.get("TARGET_THREAD_ID", "464").strip()
+_thread_id_env = os.environ.get("TARGET_THREAD_ID", "").strip()
 TARGET_THREAD_ID = int(_thread_id_env) if _thread_id_env else None
 
 SKIP_SHEETS = {"don't delete", "total jobs", "summary", "9", "10", "template", "config", "sheet1", "sheet2"}
