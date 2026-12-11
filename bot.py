@@ -240,18 +240,7 @@ def rebuild_summary_sheet(sh):
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
-
-    from gspread_formatting import set_column_width
-
-
-set_column_width(summary_ws, 'A', 160)
-set_column_width(summary_ws, 'B', 90)
-for i in range(3, 34):
-    letter = col_letter(i)
-    set_column_width(summary_ws, letter, 40)
-set_column_width(summary_ws, 'AH', 90)
-
-
+  
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     xl = pd.ExcelFile(io.BytesIO(raw_bytes))
     gc = get_gspread_client()
