@@ -10,7 +10,7 @@ from google.oauth2.service_account import Credentials
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
 
-# ==================== ပတ်ဝန်းကျင် ကိန်းရှင်များ ====================
+# ==================== Environment Variables ====================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
@@ -28,9 +28,10 @@ SCOPES = [
 ]
 
 PORT = int(os.environ.get("PORT", 10000))
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
+# Fix: strip trailing slashes to avoid path duplication
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 
-# ==================== Google Sheets ချိတ်ဆက်မှု ====================
+# ==================== Google Sheets Connection ====================
 def get_gspread_client():
     if GOOGLE_CREDENTIALS:
         creds_dict = json.loads(GOOGLE_CREDENTIALS)
@@ -40,7 +41,7 @@ def get_gspread_client():
     return gspread.authorize(creds)
 
 
-# ==================== အထောက်အကူ function များ ====================
+# ==================== Helper Functions ====================
 def is_allowed_chat(update: Update) -> bool:
     msg = update.effective_message
     if not msg:
@@ -143,11 +144,10 @@ def ensure_engineer_sheet(sh, eng_name: str):
 
 
 def rebuild_summary_sheet(sh):
-    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
+    """Rebuild the Summary sheet, splitting rows by each month"""
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
-    # Summary sheet ဖျက်
     try:
         summary_ws = sh.worksheet("Summary")
         sh.del_worksheet(summary_ws)
@@ -157,11 +157,9 @@ def rebuild_summary_sheet(sh):
     summary_ws = sh.add_worksheet(title="Summary", rows=2000, cols=35, index=0)
 
     days = list(range(1, 32))
-    # Header row
     header_row = ["Engineer Name", "Month"] + [str(d) for d in days] + ["Total Jobs"]
     summary_ws.update(values=[header_row], range_name="A1:AH1")
 
-    # Style header
     summary_ws.format("A1:AH1", {
         "backgroundColor": {"red": 0.118, "green": 0.227, "blue": 0.373},
         "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True, "fontSize": 10},
@@ -172,20 +170,17 @@ def rebuild_summary_sheet(sh):
         return
 
     all_data_rows = []
-    current_row = 2
 
     for eng_name in eng_sheets:
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
-        # ဒီ sheet ထဲက လ တွေကို ရှာ
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
 
-        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
             total = 0
@@ -208,7 +203,7 @@ def rebuild_summary_sheet(sh):
                                     day_num = dt.day
                             else:
                                 day_num = int(float(date_val))
-                        except:
+                        except Exception:
                             pass
 
                     if m == month and day_num == d:
@@ -220,16 +215,13 @@ def rebuild_summary_sheet(sh):
             row_data.append(total)
             all_data_rows.append(row_data)
 
-        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
         all_data_rows.append([])
         all_data_rows.append([])
 
-    # ဒေတာ ရေး
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
 
-    # Column width
     summary_ws.format("A:A", {"columnWidth": 160})
     summary_ws.format("B:B", {"columnWidth": 90})
     for i in range(3, 34):
@@ -298,7 +290,7 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     }
 
 
-# ==================== Telegram handler ====================
+# ==================== Telegram Handler ====================
 async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed_chat(update):
         return
@@ -316,31 +308,33 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             result = await asyncio.to_thread(merge_excel_bytes_into_total, raw_bytes)
         except Exception as exc:
-            await msg.reply_text(f"❌ အမှား: `{exc}`", parse_mode="Markdown")
+            await msg.reply_text(f"❌ Error: `{exc}`", parse_mode="Markdown")
             return
 
-    sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
+    sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "None"
     await msg.reply_text(
-        f"✅ ပေါင်းစည်းပြီးပါပြီ။\n"
-        f"• ထည့်သွင်းသည့် အရေအတွက်: {result['added_rows']}\n"
-        f"• ထပ်တူကျ၍ ကျော်သွားသည်: {result['skipped_duplicates']}\n"
-        f"• အင်ဂျင်နီယာများ: {sheets_summary}"
+        f"✅ Merge complete.\n"
+        f"• Rows added: {result['added_rows']}\n"
+        f"• Skipped duplicates: {result['skipped_duplicates']}\n"
+        f"• Engineers: {sheets_summary}"
     )
 
 
-# ==================== ပင်မ ====================
+# ==================== Main ====================
 if __name__ == "__main__":
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
 
     if WEBHOOK_URL:
-        print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
+        print(f"Bot starting in Webhook mode: {WEBHOOK_URL}")
+        # Key fix: url_path and webhook_url path must match exactly
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
             url_path="webhook",
             webhook_url=f"{WEBHOOK_URL}/webhook",
+            drop_pending_updates=True,  # Optional: clear backlog updates on restart
         )
     else:
-        print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
+        print("Bot starting in Polling mode...")
         app.run_polling()
