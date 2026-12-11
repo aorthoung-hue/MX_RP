@@ -5,4 +5,4 @@ openpyxl
 python-telegram-bot[webhooks]
 aiohttp
 google-auth-oauthlib
-
+gspread-formatting
