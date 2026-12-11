@@ -240,12 +240,15 @@ def rebuild_summary_sheet(sh):
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
 
-    summary_ws.format("A:A", {"pixelSize": 160})
-    summary_ws.format("B:B", {"pixelSize": 90})
-    for i in range(3, 34):
-        letter = col_letter(i)
-        summary_ws.format(f"{letter}:{letter}", {"pixelSize": 40})
-    summary_ws.format("AH:AH", {"pixelSize": 90})
+    from gspread_formatting import set_column_width
+
+
+set_column_width(summary_ws, 'A', 160)
+set_column_width(summary_ws, 'B', 90)
+for i in range(3, 34):
+    letter = col_letter(i)
+    set_column_width(summary_ws, letter, 40)
+set_column_width(summary_ws, 'AH', 90)
 
 
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
