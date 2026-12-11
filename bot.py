@@ -1,0 +1,347 @@
+import asyncio
+import io
+import os
+import re
+import json
+from datetime import datetime
+import pandas as pd
+import gspread
+from google.oauth2.service_account import Credentials
+from telegram import Update
+from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
+
+# ==================== ပတ်ဝန်းကျင် ကိန်းရှင်များ ====================
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
+GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
+
+TARGET_CHAT_ID = None
+TARGET_THREAD_ID = None
+
+SKIP_SHEETS = {"don't delete", "total jobs", "summary", "9", "10", "template", "config", "sheet1", "sheet2"}
+DATA_START_ROW = 6
+EXCEL_LOCK = asyncio.Lock()
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+PORT = int(os.environ.get("PORT", 10000))
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
+
+
+# ==================== Google Sheets ချိတ်ဆက်မှု ====================
+def get_gspread_client():
+    if GOOGLE_CREDENTIALS:
+        creds_dict = json.loads(GOOGLE_CREDENTIALS)
+        creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
+    else:
+        creds = Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
+    return gspread.authorize(creds)
+
+
+# ==================== အထောက်အကူ function များ ====================
+def is_allowed_chat(update: Update) -> bool:
+    msg = update.effective_message
+    if not msg:
+        return False
+    if TARGET_CHAT_ID is not None and msg.chat_id != TARGET_CHAT_ID:
+        return False
+    if TARGET_THREAD_ID is not None and msg.message_thread_id != TARGET_THREAD_ID:
+        return False
+    return True
+
+
+def clean_sheet_title(name: str) -> str:
+    cleaned = re.sub(r'[\\/*?:\[\]]+', "", name).strip()
+    return cleaned[:31]
+
+
+def find_next_row(ws) -> int:
+    all_vals = ws.get_all_values()
+    last_used = DATA_START_ROW - 1
+    for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
+        row = all_vals[idx]
+        def has_val(i):
+            return i < len(row) and row[i] is not None and str(row[i]).strip() != ""
+        if has_val(3) or has_val(4) or has_val(2):
+            last_used = idx + 1
+    return last_used + 1
+
+
+def existing_job_nos(ws) -> set:
+    jobs = set()
+    all_vals = ws.get_all_values()
+    for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
+        row = all_vals[idx]
+        if len(row) > 3 and row[3] is not None:
+            val = str(row[3]).strip()
+            if val:
+                jobs.add(val)
+    return jobs
+
+
+def extract_member_rows(df_raw: pd.DataFrame) -> list:
+    header_idx = None
+    for idx, row in df_raw.iterrows():
+        row_strs = [str(x).strip().lower() for x in row.values if pd.notna(x)]
+        if "job/ cs no." in row_strs and "model code" in row_strs:
+            header_idx = idx
+            break
+    if header_idx is None:
+        return []
+
+    headers = [str(x).strip() if pd.notna(x) else "" for x in df_raw.iloc[header_idx]]
+    body = df_raw.iloc[header_idx + 1:].copy()
+    body.columns = headers
+
+    col_month = next((c for c in body.columns if c.lower() == "month"), None)
+    col_date = next((c for c in body.columns if c.lower() == "date"), None)
+    col_job = next((c for c in body.columns if "job" in c.lower()), None)
+    col_model = next((c for c in body.columns if "model" in c.lower()), None)
+    col_symptom = next((c for c in body.columns if "symptom" in c.lower()), None)
+    col_defect = next((c for c in body.columns if "defect" in c.lower()), None)
+    col_desc = next((c for c in body.columns if "repair" in c.lower()), None)
+    col_status = next((c for c in body.columns if c.lower() == "status"), None)
+
+    if not col_job or not col_model:
+        return []
+
+    default_month = datetime.now().strftime("%b").upper()
+    rows_out = []
+    for _, r in body.iterrows():
+        job_val = r.get(col_job)
+        model_val = r.get(col_model)
+        if pd.isna(job_val) and pd.isna(model_val):
+            continue
+        job_str = "" if pd.isna(job_val) else str(job_val).strip()
+        model_str = "" if pd.isna(model_val) else str(model_val).strip()
+        if not job_str and not model_str:
+            continue
+        if job_str.endswith(".0"):
+            job_str = job_str[:-2]
+
+        month_val = default_month if (not col_month or pd.isna(r.get(col_month)) or str(r.get(col_month)).strip() == "") else str(r.get(col_month)).strip().upper()
+        date_val = None if (not col_date or pd.isna(r.get(col_date))) else r.get(col_date)
+        symptom_val = None if (not col_symptom or pd.isna(r.get(col_symptom))) else str(r.get(col_symptom)).strip()
+        defect_val = None if (not col_defect or pd.isna(r.get(col_defect))) else str(r.get(col_defect)).strip()
+        desc_val = None if (not col_desc or pd.isna(r.get(col_desc))) else str(r.get(col_desc)).strip()
+        status_val = None if (not col_status or pd.isna(r.get(col_status))) else str(r.get(col_status)).strip()
+
+        rows_out.append([month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val])
+    return rows_out
+
+
+def ensure_engineer_sheet(sh, eng_name: str):
+    try:
+        return sh.worksheet(eng_name)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=eng_name, rows=1000, cols=9)
+        headers = ["No", "Month", "Date", "Job/ CS No.", "Model Code", "Symptom", "Defect", "Repair Description", "Status"]
+        ws.update(values=[headers], range_name="A5:I5")
+        return ws
+
+
+def rebuild_summary_sheet(sh):
+    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
+    all_sheets = sh.worksheets()
+    eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
+
+    # Summary sheet ဖျက်
+    try:
+        summary_ws = sh.worksheet("Summary")
+        sh.del_worksheet(summary_ws)
+    except gspread.WorksheetNotFound:
+        pass
+
+    summary_ws = sh.add_worksheet(title="Summary", rows=2000, cols=35, index=0)
+
+    days = list(range(1, 32))
+    # Header row
+    header_row = ["Engineer Name", "Month"] + [str(d) for d in days] + ["Total Jobs"]
+    summary_ws.update(values=[header_row], range_name="A1:AH1")
+
+    # Style header
+    summary_ws.format("A1:AH1", {
+        "backgroundColor": {"red": 0.118, "green": 0.227, "blue": 0.373},
+        "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True, "fontSize": 10},
+        "horizontalAlignment": "CENTER"
+    })
+
+    if not eng_sheets:
+        return
+
+    all_data_rows = []
+    current_row = 2
+
+    for eng_name in eng_sheets:
+        ws_eng = sh.worksheet(eng_name)
+        all_vals = ws_eng.get_all_values()
+
+        # ဒီ sheet ထဲက လ တွေကို ရှာ
+        months_in_sheet = set()
+        for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
+            row = all_vals[r_idx]
+            if len(row) > 1 and row[1] and str(row[1]).strip():
+                months_in_sheet.add(str(row[1]).strip().upper())
+
+        # လ တစ်ခုချင်းစီအတွက် တန်းတစ်ခု
+        for month in sorted(months_in_sheet):
+            row_data = [eng_name, month]
+            total = 0
+
+            for d in days:
+                cnt = 0
+                for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
+                    row = all_vals[r_idx]
+                    if len(row) < 3:
+                        continue
+                    m = str(row[1]).strip().upper() if len(row) > 1 and row[1] else ""
+                    date_val = row[2] if len(row) > 2 else ""
+
+                    day_num = None
+                    if date_val:
+                        try:
+                            if isinstance(date_val, str):
+                                dt = pd.to_datetime(date_val, errors="coerce")
+                                if pd.notna(dt):
+                                    day_num = dt.day
+                            else:
+                                day_num = int(float(date_val))
+                        except:
+                            pass
+
+                    if m == month and day_num == d:
+                        cnt += 1
+
+                row_data.append(cnt)
+                total += cnt
+
+            row_data.append(total)
+            all_data_rows.append(row_data)
+
+        # Engineer တစ်ယောက်ပြီးတိုင်း ၂ တန်း ကွက်လပ်
+        all_data_rows.append([])
+        all_data_rows.append([])
+
+    # ဒေတာ ရေး
+    if all_data_rows:
+        end_row = 1 + len(all_data_rows)
+        summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
+
+    # Column width
+    summary_ws.format("A:A", {"columnWidth": 160})
+    summary_ws.format("B:B", {"columnWidth": 90})
+    for i in range(3, 34):
+        col_letter = chr(64 + i) if i <= 26 else 'A' + chr(64 + i - 26)
+        summary_ws.format(f"{col_letter}:{col_letter}", {"columnWidth": 40})
+    summary_ws.format("AH:AH", {"columnWidth": 90})
+
+
+def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
+    xl = pd.ExcelFile(io.BytesIO(raw_bytes))
+    gc = get_gspread_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+
+    added_total = 0
+    skipped_total = 0
+    updated_sheets = []
+
+    for raw_sheet_name in xl.sheet_names:
+        clean_name = clean_sheet_title(raw_sheet_name)
+        if not clean_name or clean_name.lower() in SKIP_SHEETS:
+            continue
+
+        df_raw = xl.parse(raw_sheet_name, header=None)
+        extracted = extract_member_rows(df_raw)
+        if not extracted:
+            continue
+
+        is_new_sheet = False
+        try:
+            ws_t = sh.worksheet(clean_name)
+        except gspread.WorksheetNotFound:
+            ws_t = ensure_engineer_sheet(sh, clean_name)
+            is_new_sheet = True
+
+        seen_jobs = existing_job_nos(ws_t)
+        next_r = find_next_row(ws_t)
+        added_sheet = 0
+
+        rows_to_write = []
+        for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val in extracted:
+            if job_str and job_str in seen_jobs:
+                skipped_total += 1
+                continue
+            seq_no = next_r - DATA_START_ROW + 1
+            row = [seq_no, month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val]
+            rows_to_write.append(row)
+            if job_str:
+                seen_jobs.add(job_str)
+            next_r += 1
+            added_sheet += 1
+            added_total += 1
+
+        if rows_to_write:
+            end_row = DATA_START_ROW + len(rows_to_write) - 1
+            ws_t.update(values=rows_to_write, range_name=f"A{DATA_START_ROW}:I{end_row}")
+            tag = " [New Sheet]" if is_new_sheet else ""
+            updated_sheets.append(f"{clean_name} (+{added_sheet}){tag}")
+
+    if added_total > 0:
+        rebuild_summary_sheet(sh)
+
+    return {
+        "added_rows": added_total,
+        "skipped_duplicates": skipped_total,
+        "sheets": updated_sheets,
+    }
+
+
+# ==================== Telegram handler ====================
+async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed_chat(update):
+        return
+    msg = update.effective_message
+    doc = msg.document if msg else None
+    if not doc or not (doc.file_name or "").lower().endswith((".xlsx", ".xls")):
+        return
+
+    tg_file = await context.bot.get_file(doc.file_id)
+    buf = io.BytesIO()
+    await tg_file.download_to_memory(out=buf)
+    raw_bytes = buf.getvalue()
+
+    async with EXCEL_LOCK:
+        try:
+            result = await asyncio.to_thread(merge_excel_bytes_into_total, raw_bytes)
+        except Exception as exc:
+            await msg.reply_text(f"❌ အမှား: `{exc}`", parse_mode="Markdown")
+            return
+
+    sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
+    await msg.reply_text(
+        f"✅ ပေါင်းစည်းပြီးပါပြီ။\n"
+        f"• ထည့်သွင်းသည့် အရေအတွက်: {result['added_rows']}\n"
+        f"• ထပ်တူကျ၍ ကျော်သွားသည်: {result['skipped_duplicates']}\n"
+        f"• အင်ဂျင်နီယာများ: {sheets_summary}"
+    )
+
+
+# ==================== ပင်မ ====================
+if __name__ == "__main__":
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
+
+    if WEBHOOK_URL:
+        print(f"Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path="webhook",
+            webhook_url=f"{WEBHOOK_URL}/webhook",
+        )
+    else:
+        print("Bot သည် Polling မုဒ်ဖြင့် စတင်နေပါသည်...")
+        app.run_polling()

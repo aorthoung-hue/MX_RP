@@ -1,0 +1,5 @@
+python-telegram-bot
+gspread
+google-auth
+pandas
+openpyxl
