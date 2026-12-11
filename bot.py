@@ -15,8 +15,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
 
-TARGET_CHAT_ID = None
-TARGET_THREAD_ID = None
+TARGET_CHAT_ID = -1004424706597
+TARGET_THREAD_ID = 464
 
 SKIP_SHEETS = {"don't delete", "total jobs", "summary", "9", "10", "template", "config", "sheet1", "sheet2"}
 DATA_START_ROW = 6
