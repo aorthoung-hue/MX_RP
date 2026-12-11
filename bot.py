@@ -28,7 +28,7 @@ SCOPES = [
 ]
 
 PORT = int(os.environ.get("PORT", 10000))
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
+WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", os.environ.get("WEBHOOK_URL", ""))
 
 
 # ==================== Google Sheets ချိတ်ဆက်မှု ====================
