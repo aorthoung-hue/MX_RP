@@ -184,7 +184,6 @@ def extract_member_rows_from_list(rows: list) -> list:
     idx_defect = find_col(lambda h: "defect" in h)
     idx_desc = find_col(lambda h: "repair" in h)
     idx_status = find_col(lambda h: h == "status")
-    # Column J (Adjustment / Remark) ကို header မှ ရှာရန်၊ မတွေ့ပါက Column J (index 9) ကို တိုက်ရိုက်ယူရန်
     idx_col_j = find_col(lambda h: "adjust" in h or "remark" in h or "note" in h)
     if idx_col_j is None:
         idx_col_j = 9
@@ -472,7 +471,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"🫶 ကျေးဇူးပါ။\n"
-        f"   အင်ဂျင်နီယာ: {sheets_summary}"
+        f"   ဖုန်းပြုပြင် ဆရာဝန်ကြီးရေ: {sheets_summary}"
     )
 
 
@@ -503,12 +502,33 @@ async def webhook_handler(request):
 application = None
 
 
+async def setup_webhook_with_retry(bot, url: str):
+    """Telegram API Timeout ဖြစ်ပါက Server မကျစေဘဲ အကြိမ်ကြိမ် ပြန်ချိတ်ပေးသည်"""
+    for attempt in range(1, 11):
+        try:
+            await bot.set_webhook(url=url)
+            log(f"[INFO] Webhook successfully set to: {url}")
+            return
+        except Exception as exc:
+            log(f"[WARN] set_webhook attempt {attempt}/10 failed ({exc}), retrying in 5s...")
+            await asyncio.sleep(5)
+    log("[ERROR] Failed to set webhook after 10 attempts.")
+
+
 async def main():
     global application
 
     log(f"[INFO] Starting bot with ALLOWED_CHAT_IDS={ALLOWED_CHAT_IDS}, TARGET_THREAD_ID={TARGET_THREAD_ID}")
 
-    application = ApplicationBuilder().token(BOT_TOKEN).build()
+    application = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .pool_timeout(30.0)
+        .build()
+    )
     application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
     application.add_error_handler(error_handler)
 
@@ -517,10 +537,7 @@ async def main():
         await application.run_polling()
         return
 
-    log(f"[INFO] Bot သည် Webhook မုဒ်ဖြင့် စတင်နေပါသည်: {WEBHOOK_URL}")
-    await application.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook")
-    log(f"[INFO] Webhook set to: {WEBHOOK_URL}/webhook")
-
+    # Render port ကို အရင်ဖွင့်ထားမှ Timeout မဖြစ်ဘဲ Live ဖြစ်မည်
     aio_app = web.Application()
     aio_app.router.add_get("/", health_handler)
     aio_app.router.add_get("/health", health_handler)
@@ -534,6 +551,7 @@ async def main():
 
     async with application:
         await application.start()
+        asyncio.create_task(setup_webhook_with_retry(application.bot, f"{WEBHOOK_URL}/webhook"))
         await asyncio.Event().wait()
 
 
