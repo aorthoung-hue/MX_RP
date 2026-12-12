@@ -18,9 +18,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", None)
 
-# Environment variable မှ ယူရန် (မထည့်ထားပါက default တန်ဖိုး သုံးမည်)
+# Environment variable မှ ယူရန် (အလွတ်ထားပါက Group အားလုံးကို လက်ခံမည်)
 _chat_id_env = os.environ.get("TARGET_CHAT_ID", "").strip()
-TARGET_CHAT_ID = int(_chat_id_env) if _chat_id_env else None
+ALLOWED_CHAT_IDS = {int(x.strip()) for x in _chat_id_env.split(",") if x.strip()}
 
 _thread_id_env = os.environ.get("TARGET_THREAD_ID", "").strip()
 TARGET_THREAD_ID = int(_thread_id_env) if _thread_id_env else None
@@ -58,7 +58,7 @@ def is_allowed_chat(update: Update) -> bool:
     msg = update.effective_message
     if not msg:
         return False
-    if TARGET_CHAT_ID is not None and msg.chat_id != TARGET_CHAT_ID:
+    if ALLOWED_CHAT_IDS and msg.chat_id not in ALLOWED_CHAT_IDS:
         return False
     if TARGET_THREAD_ID is not None and msg.message_thread_id != TARGET_THREAD_ID:
         return False
@@ -135,7 +135,9 @@ def extract_member_rows(df_raw: pd.DataFrame) -> list:
     header_idx = None
     for idx, row in df_raw.iterrows():
         row_strs = [str(x).strip().lower() for x in row.values if pd.notna(x)]
-        if "job/ cs no." in row_strs and "model code" in row_strs:
+        has_job = any("job" in s and "no" in s for s in row_strs)
+        has_model = any("model" in s for s in row_strs)
+        if has_job and has_model:
             header_idx = idx
             break
     if header_idx is None:
@@ -299,9 +301,10 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
         if not clean_name or clean_name.lower() in SKIP_SHEETS:
             continue
 
-        df_raw = xl.parse(raw_sheet_name, header=None)
+        df_raw = pd.read_excel(xl, sheet_name=raw_sheet_name, header=None)
         extracted = extract_member_rows(df_raw)
         if not extracted:
+            log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: no valid rows extracted")
             continue
 
         is_new_sheet = False
@@ -359,7 +362,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     log(f"[DEBUG] Incoming doc: chat_id={msg.chat_id} thread_id={msg.message_thread_id} file={doc_name}")
 
     if not is_allowed_chat(update):
-        log(f"[DEBUG] Ignored: expected chat_id={TARGET_CHAT_ID}, thread_id={TARGET_THREAD_ID}")
+        log(f"[DEBUG] Ignored: expected chat_id={ALLOWED_CHAT_IDS}, thread_id={TARGET_THREAD_ID}")
         return
 
     if not doc or not (doc_name or "").lower().endswith((".xlsx", ".xls")):
@@ -403,7 +406,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"🫶 ကျေးဇူးပါ။\n"
-        f"   အင်ဂျင်နီယာ: {sheets_summary}"
+        f"   ဖုန်းပြုပြင် ဆရာဝန်ကြီးရေ: {sheets_summary}"
     )
 
 
@@ -437,7 +440,7 @@ application = None
 async def main():
     global application
 
-    log(f"[INFO] Starting bot with TARGET_CHAT_ID={TARGET_CHAT_ID}, TARGET_THREAD_ID={TARGET_THREAD_ID}")
+    log(f"[INFO] Starting bot with ALLOWED_CHAT_IDS={ALLOWED_CHAT_IDS}, TARGET_THREAD_ID={TARGET_THREAD_ID}")
 
     application = ApplicationBuilder().token(BOT_TOKEN).build()
     application.add_handler(MessageHandler(filters.Document.ALL, handle_excel_document))
