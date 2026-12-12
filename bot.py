@@ -5,6 +5,7 @@ import re
 import json
 import traceback
 from datetime import datetime
+import openpyxl
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
@@ -25,7 +26,11 @@ ALLOWED_CHAT_IDS = {int(x.strip()) for x in _chat_id_env.split(",") if x.strip()
 _thread_id_env = os.environ.get("TARGET_THREAD_ID", "").strip()
 TARGET_THREAD_ID = int(_thread_id_env) if _thread_id_env else None
 
-SKIP_SHEETS = {"don't delete", "total jobs", "summary", "9", "10", "template", "config", "sheet1", "sheet2"}
+SKIP_SHEETS = {
+    "don't delete", "total jobs", "summary", "9", "10",
+    "template", "config", "sheet1", "sheet2",
+    "mx team reply", "mx team ph no"
+}
 DATA_START_ROW = 6
 EXCEL_LOCK = asyncio.Lock()
 
@@ -84,6 +89,9 @@ def parse_day(date_val):
     if date_val is None or str(date_val).strip() == "":
         return None
 
+    if isinstance(date_val, datetime):
+        return date_val.day
+
     if isinstance(date_val, (int, float)):
         try:
             return int(float(date_val))
@@ -131,10 +139,27 @@ def existing_job_nos(ws) -> set:
     return jobs
 
 
-def extract_member_rows(df_raw: pd.DataFrame) -> list:
+def read_sheet_rows_fast(ws) -> list:
+    """openpyxl read_only ဖြင့် ဖတ်ပြီး အလွတ်တန်း ၁၀၀ ကျော်ပါက ချက်ချင်းရပ်ပေးသည်"""
+    rows = []
+    empty_streak = 0
+    for row in ws.iter_rows(max_col=15, values_only=True):
+        row_list = list(row)
+        if any(v is not None and str(v).strip() != "" for v in row_list):
+            rows.append(row_list)
+            empty_streak = 0
+        else:
+            rows.append(row_list)
+            empty_streak += 1
+            if empty_streak > 100 and len(rows) > 20:
+                break
+    return rows
+
+
+def extract_member_rows_from_list(rows: list) -> list:
     header_idx = None
-    for idx, row in df_raw.iterrows():
-        row_strs = [str(x).strip().lower() for x in row.values if pd.notna(x)]
+    for idx, row in enumerate(rows[:30]):
+        row_strs = [str(x).strip().lower() for x in row if x is not None]
         has_job = any("job" in s and "no" in s for s in row_strs)
         has_model = any("model" in s for s in row_strs)
         if has_job and has_model:
@@ -143,44 +168,77 @@ def extract_member_rows(df_raw: pd.DataFrame) -> list:
     if header_idx is None:
         return []
 
-    headers = [str(x).strip() if pd.notna(x) else "" for x in df_raw.iloc[header_idx]]
-    body = df_raw.iloc[header_idx + 1:].copy()
-    body.columns = headers
+    headers = [str(x).strip().lower() if x is not None else "" for x in rows[header_idx]]
 
-    col_month = next((c for c in body.columns if c.lower() == "month"), None)
-    col_date = next((c for c in body.columns if c.lower() == "date"), None)
-    col_job = next((c for c in body.columns if "job" in c.lower()), None)
-    col_model = next((c for c in body.columns if "model" in c.lower()), None)
-    col_symptom = next((c for c in body.columns if "symptom" in c.lower()), None)
-    col_defect = next((c for c in body.columns if "defect" in c.lower()), None)
-    col_desc = next((c for c in body.columns if "repair" in c.lower()), None)
-    col_status = next((c for c in body.columns if c.lower() == "status"), None)
+    def find_col(pred):
+        for i, h in enumerate(headers):
+            if pred(h):
+                return i
+        return None
 
-    if not col_job or not col_model:
+    idx_month = find_col(lambda h: h == "month")
+    idx_date = find_col(lambda h: h == "date")
+    idx_job = find_col(lambda h: "job" in h)
+    idx_model = find_col(lambda h: "model" in h)
+    idx_symptom = find_col(lambda h: "symptom" in h)
+    idx_defect = find_col(lambda h: "defect" in h)
+    idx_desc = find_col(lambda h: "repair" in h)
+    idx_status = find_col(lambda h: h == "status")
+    # Column J (Adjustment / Remark) ကို header မှ ရှာရန်၊ မတွေ့ပါက Column J (index 9) ကို တိုက်ရိုက်ယူရန်
+    idx_col_j = find_col(lambda h: "adjust" in h or "remark" in h or "note" in h)
+    if idx_col_j is None:
+        idx_col_j = 9
+
+    if idx_job is None or idx_model is None:
         return []
 
     default_month = datetime.now().strftime("%b").upper()
     rows_out = []
-    for _, r in body.iterrows():
-        job_val = r.get(col_job)
-        model_val = r.get(col_model)
-        if pd.isna(job_val) and pd.isna(model_val):
-            continue
-        job_str = "" if pd.isna(job_val) else str(job_val).strip()
-        model_str = "" if pd.isna(model_val) else str(model_val).strip()
+
+    def get_cell(r, col_idx):
+        if col_idx is None or col_idx >= len(r):
+            return None
+        return r[col_idx]
+
+    for r in rows[header_idx + 1:]:
+        job_val = get_cell(r, idx_job)
+        model_val = get_cell(r, idx_model)
+
+        job_str = "" if job_val is None else str(job_val).strip()
+        model_str = "" if model_val is None else str(model_val).strip()
         if not job_str and not model_str:
             continue
         if job_str.endswith(".0"):
             job_str = job_str[:-2]
 
-        month_val = default_month if (not col_month or pd.isna(r.get(col_month)) or str(r.get(col_month)).strip() == "") else str(r.get(col_month)).strip().upper()
-        date_val = None if (not col_date or pd.isna(r.get(col_date))) else r.get(col_date)
-        symptom_val = None if (not col_symptom or pd.isna(r.get(col_symptom))) else str(r.get(col_symptom)).strip()
-        defect_val = None if (not col_defect or pd.isna(r.get(col_defect))) else str(r.get(col_defect)).strip()
-        desc_val = None if (not col_desc or pd.isna(r.get(col_desc))) else str(r.get(col_desc)).strip()
-        status_val = None if (not col_status or pd.isna(r.get(col_status))) else str(r.get(col_status)).strip()
+        m_raw = get_cell(r, idx_month)
+        month_val = default_month if (m_raw is None or str(m_raw).strip() == "") else str(m_raw).strip().upper()
 
-        rows_out.append([month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val])
+        d_raw = get_cell(r, idx_date)
+        if isinstance(d_raw, datetime):
+            date_val = d_raw.day
+        else:
+            date_val = d_raw
+
+        sym_raw = get_cell(r, idx_symptom)
+        symptom_val = None if sym_raw is None else str(sym_raw).strip()
+
+        def_raw = get_cell(r, idx_defect)
+        defect_val = None if def_raw is None else str(def_raw).strip()
+
+        desc_raw = get_cell(r, idx_desc)
+        desc_val = None if desc_raw is None else str(desc_raw).strip()
+
+        st_raw = get_cell(r, idx_status)
+        status_val = None if st_raw is None else str(st_raw).strip()
+
+        col_j_raw = get_cell(r, idx_col_j)
+        col_j_val = None if (col_j_raw is None or str(col_j_raw).strip() == "") else str(col_j_raw).strip()
+
+        rows_out.append([
+            month_val, date_val, job_str, model_str,
+            symptom_val, defect_val, desc_val, status_val, col_j_val
+        ])
     return rows_out
 
 
@@ -188,9 +246,12 @@ def ensure_engineer_sheet(sh, eng_name: str):
     try:
         return sh.worksheet(eng_name)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=eng_name, rows=1000, cols=9)
-        headers = ["No", "Month", "Date", "Job/ CS No.", "Model Code", "Symptom", "Defect", "Repair Description", "Status"]
-        ws.update(values=[headers], range_name="A5:I5")
+        ws = sh.add_worksheet(title=eng_name, rows=1000, cols=10)
+        headers = [
+            "No", "Month", "Date", "Job/ CS No.", "Model Code",
+            "Symptom", "Defect", "Repair Description", "Status", "Adjustment"
+        ]
+        ws.update(values=[headers], range_name="A5:J5")
         return ws
 
 
@@ -237,15 +298,11 @@ def rebuild_summary_sheet(sh):
         ws_eng = sh.worksheet(eng_name)
         all_vals = ws_eng.get_all_values()
 
-        log(f"[DEBUG] Sheet: {eng_name}, total rows: {len(all_vals)}")
-
         months_in_sheet = set()
         for r_idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
             row = all_vals[r_idx]
             if len(row) > 1 and row[1] and str(row[1]).strip():
                 months_in_sheet.add(str(row[1]).strip().upper())
-
-        log(f"[DEBUG] Months in {eng_name}: {months_in_sheet}")
 
         for month in sorted(months_in_sheet):
             row_data = [eng_name, month]
@@ -288,7 +345,7 @@ def rebuild_summary_sheet(sh):
 
 
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
-    xl = pd.ExcelFile(io.BytesIO(raw_bytes))
+    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
 
@@ -296,50 +353,58 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     skipped_total = 0
     updated_sheets = []
 
-    for raw_sheet_name in xl.sheet_names:
-        clean_name = clean_sheet_title(raw_sheet_name)
-        if not clean_name or clean_name.lower() in SKIP_SHEETS:
-            continue
-
-        df_raw = pd.read_excel(xl, sheet_name=raw_sheet_name, header=None)
-        extracted = extract_member_rows(df_raw)
-        if not extracted:
-            log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: no valid rows extracted")
-            continue
-
-        is_new_sheet = False
-        try:
-            ws_t = sh.worksheet(clean_name)
-        except gspread.WorksheetNotFound:
-            ws_t = ensure_engineer_sheet(sh, clean_name)
-            is_new_sheet = True
-
-        seen_jobs = existing_job_nos(ws_t)
-        next_r = find_next_row(ws_t)
-        added_sheet = 0
-
-        rows_to_write = []
-        for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val in extracted:
-            norm_job = normalize_job_no(job_str)
-            if norm_job and norm_job in seen_jobs:
-                log(f"[SKIP] sheet={clean_name} job='{job_str}' norm='{norm_job}' already exists")
-                skipped_total += 1
+    try:
+        for raw_sheet_name in wb.sheetnames:
+            clean_name = clean_sheet_title(raw_sheet_name)
+            if not clean_name or clean_name.lower() in SKIP_SHEETS:
                 continue
-            seq_no = next_r - DATA_START_ROW + 1
-            row = [seq_no, month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val]
-            rows_to_write.append(row)
-            if norm_job:
-                seen_jobs.add(norm_job)
-            next_r += 1
-            added_sheet += 1
-            added_total += 1
 
-        if rows_to_write:
-            end_row = next_r - 1
-            start_row = end_row - len(rows_to_write) + 1
-            ws_t.update(values=rows_to_write, range_name=f"A{start_row}:I{end_row}")
-            tag = " [New Sheet]" if is_new_sheet else ""
-            updated_sheets.append(f"{clean_name} (+{added_sheet}){tag}")
+            ws_xl = wb[raw_sheet_name]
+            rows_list = read_sheet_rows_fast(ws_xl)
+            extracted = extract_member_rows_from_list(rows_list)
+            if not extracted:
+                log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: no valid rows extracted")
+                continue
+
+            log(f"[DEBUG] Sheet '{clean_name}': extracted {len(extracted)} rows")
+
+            is_new_sheet = False
+            try:
+                ws_t = sh.worksheet(clean_name)
+            except gspread.WorksheetNotFound:
+                ws_t = ensure_engineer_sheet(sh, clean_name)
+                is_new_sheet = True
+
+            seen_jobs = existing_job_nos(ws_t)
+            next_r = find_next_row(ws_t)
+            added_sheet = 0
+
+            rows_to_write = []
+            for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val, col_j_val in extracted:
+                norm_job = normalize_job_no(job_str)
+                if norm_job and norm_job in seen_jobs:
+                    skipped_total += 1
+                    continue
+                seq_no = next_r - DATA_START_ROW + 1
+                row = [
+                    seq_no, month_val, date_val, job_str, model_str,
+                    symptom_val, defect_val, desc_val, status_val, col_j_val
+                ]
+                rows_to_write.append(row)
+                if norm_job:
+                    seen_jobs.add(norm_job)
+                next_r += 1
+                added_sheet += 1
+                added_total += 1
+
+            if rows_to_write:
+                end_row = next_r - 1
+                start_row = end_row - len(rows_to_write) + 1
+                ws_t.update(values=rows_to_write, range_name=f"A{start_row}:J{end_row}")
+                tag = " [New Sheet]" if is_new_sheet else ""
+                updated_sheets.append(f"{clean_name} (+{added_sheet}){tag}")
+    finally:
+        wb.close()
 
     if added_total > 0:
         rebuild_summary_sheet(sh)
@@ -394,6 +459,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     raw_bytes = buf.getvalue()
+    log(f"[DEBUG] Downloaded {len(raw_bytes)} bytes, processing...")
 
     async with EXCEL_LOCK:
         try:
@@ -406,7 +472,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"🫶 ကျေးဇူးပါ။\n"
-        f"   ဖုန်းပြုပြင် ဆရာဝန်ကြီးရေ: {sheets_summary}"
+        f"   အင်ဂျင်နီယာ: {sheets_summary}"
     )
 
 
