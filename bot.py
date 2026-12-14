@@ -115,8 +115,7 @@ def parse_day(date_val):
     return None
 
 
-def find_next_row(ws) -> int:
-    all_vals = ws.get_all_values()
+def find_next_row(all_vals: list) -> int:
     last_used = DATA_START_ROW - 1
     for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
         row = all_vals[idx]
@@ -127,15 +126,19 @@ def find_next_row(ws) -> int:
     return last_used + 1
 
 
-def existing_job_nos(ws) -> set:
-    jobs = set()
-    all_vals = ws.get_all_values()
+def existing_jobs_map(all_vals: list) -> dict:
+    """ရှိနှင့်ပြီးသား Job No. များကို {norm_job: {"row_num": int, "col_j": str}} အဖြစ် ပြန်ပေးသည်"""
+    jobs = {}
     for idx in range(DATA_START_ROW - 1, min(len(all_vals), 5000)):
         row = all_vals[idx]
         if len(row) > 3 and row[3] is not None:
             val = normalize_job_no(row[3])
             if val:
-                jobs.add(val)
+                col_j_val = str(row[9]).strip() if len(row) > 9 and row[9] is not None else ""
+                jobs[val] = {
+                    "row_num": idx + 1,
+                    "col_j": col_j_val
+                }
     return jobs
 
 
@@ -185,8 +188,8 @@ def extract_member_rows_from_list(rows: list) -> list:
     idx_desc = find_col(lambda h: "repair" in h)
     idx_status = find_col(lambda h: h == "status")
     idx_col_j = find_col(lambda h: "adjust" in h or "remark" in h or "note" in h)
-    if idx_col_j is None:
-        idx_col_j = 9
+    if idx_col_j is None and idx_status is not None:
+        idx_col_j = idx_status + 1
 
     if idx_job is None or idx_model is None:
         return []
@@ -220,19 +223,19 @@ def extract_member_rows_from_list(rows: list) -> list:
             date_val = d_raw
 
         sym_raw = get_cell(r, idx_symptom)
-        symptom_val = None if sym_raw is None else str(sym_raw).strip()
+        symptom_val = "" if sym_raw is None else str(sym_raw).strip()
 
         def_raw = get_cell(r, idx_defect)
-        defect_val = None if def_raw is None else str(def_raw).strip()
+        defect_val = "" if def_raw is None else str(def_raw).strip()
 
         desc_raw = get_cell(r, idx_desc)
-        desc_val = None if desc_raw is None else str(desc_raw).strip()
+        desc_val = "" if desc_raw is None else str(desc_raw).strip()
 
         st_raw = get_cell(r, idx_status)
-        status_val = None if st_raw is None else str(st_raw).strip()
+        status_val = "" if st_raw is None else str(st_raw).strip()
 
         col_j_raw = get_cell(r, idx_col_j)
-        col_j_val = None if (col_j_raw is None or str(col_j_raw).strip() == "") else str(col_j_raw).strip()
+        col_j_val = "" if (col_j_raw is None or str(col_j_raw).strip() == "") else str(col_j_raw).strip()
 
         rows_out.append([
             month_val, date_val, job_str, model_str,
@@ -242,14 +245,20 @@ def extract_member_rows_from_list(rows: list) -> list:
 
 
 def ensure_engineer_sheet(sh, eng_name: str):
+    headers = [
+        "No", "Month", "Date", "Job/ CS No.", "Model Code",
+        "Symptom", "Defect", "Repair Description", "Status", "Adjustment"
+    ]
     try:
-        return sh.worksheet(eng_name)
+        ws = sh.worksheet(eng_name)
+        if ws.col_count < 10:
+            ws.add_cols(10 - ws.col_count)
+        j5_val = ws.acell("J5").value
+        if not j5_val or str(j5_val).strip() == "":
+            ws.update(values=[["Adjustment"]], range_name="J5")
+        return ws
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=eng_name, rows=1000, cols=10)
-        headers = [
-            "No", "Month", "Date", "Job/ CS No.", "Model Code",
-            "Symptom", "Defect", "Repair Description", "Status", "Adjustment"
-        ]
         ws.update(values=[headers], range_name="A5:J5")
         return ws
 
@@ -266,8 +275,6 @@ def rebuild_summary_sheet(sh):
     """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
     all_sheets = sh.worksheets()
     eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
-
-    log(f"[DEBUG] Engineer sheets: {eng_sheets}")
 
     try:
         summary_ws = sh.worksheet("Summary")
@@ -288,7 +295,6 @@ def rebuild_summary_sheet(sh):
     })
 
     if not eng_sheets:
-        log("[DEBUG] No engineer sheets found")
         return
 
     all_data_rows = []
@@ -333,7 +339,6 @@ def rebuild_summary_sheet(sh):
     if all_data_rows:
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
-        log(f"[DEBUG] Summary written: {len(all_data_rows)} rows")
 
     set_column_width(summary_ws, 'A', 160)
     set_column_width(summary_ws, 'B', 90)
@@ -349,6 +354,7 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     sh = gc.open_by_key(SPREADSHEET_ID)
 
     added_total = 0
+    updated_col_j_total = 0
     skipped_total = 0
     updated_sheets = []
 
@@ -365,25 +371,36 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
                 log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: no valid rows extracted")
                 continue
 
-            log(f"[DEBUG] Sheet '{clean_name}': extracted {len(extracted)} rows")
+            is_new_sheet = clean_name not in [w.title for w in sh.worksheets()]
+            ws_t = ensure_engineer_sheet(sh, clean_name)
 
-            is_new_sheet = False
-            try:
-                ws_t = sh.worksheet(clean_name)
-            except gspread.WorksheetNotFound:
-                ws_t = ensure_engineer_sheet(sh, clean_name)
-                is_new_sheet = True
+            all_vals = ws_t.get_all_values()
+            jobs_map = existing_jobs_map(all_vals)
+            next_r = find_next_row(all_vals)
 
-            seen_jobs = existing_job_nos(ws_t)
-            next_r = find_next_row(ws_t)
             added_sheet = 0
-
+            updated_j_sheet = 0
             rows_to_write = []
+            col_j_updates = []
+
             for month_val, date_val, job_str, model_str, symptom_val, defect_val, desc_val, status_val, col_j_val in extracted:
                 norm_job = normalize_job_no(job_str)
-                if norm_job and norm_job in seen_jobs:
-                    skipped_total += 1
+
+                if norm_job and norm_job in jobs_map:
+                    existing_info = jobs_map[norm_job]
+                    # ရှိပြီးသား row ရဲ့ Column J ဗလာဖြစ်နေပြီး အသစ်ထဲမှာ Adjustment ပါလာရင် Update လုပ်မည်
+                    if col_j_val and not existing_info["col_j"]:
+                        col_j_updates.append({
+                            "range": f"J{existing_info['row_num']}",
+                            "values": [[col_j_val]]
+                        })
+                        existing_info["col_j"] = col_j_val
+                        updated_j_sheet += 1
+                        updated_col_j_total += 1
+                    else:
+                        skipped_total += 1
                     continue
+
                 seq_no = next_r - DATA_START_ROW + 1
                 row = [
                     seq_no, month_val, date_val, job_str, model_str,
@@ -391,17 +408,28 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
                 ]
                 rows_to_write.append(row)
                 if norm_job:
-                    seen_jobs.add(norm_job)
+                    jobs_map[norm_job] = {"row_num": next_r, "col_j": col_j_val}
                 next_r += 1
                 added_sheet += 1
                 added_total += 1
+
+            if col_j_updates:
+                ws_t.batch_update(col_j_updates)
+                log(f"[DEBUG] Sheet '{clean_name}': updated {updated_j_sheet} Column J cells")
 
             if rows_to_write:
                 end_row = next_r - 1
                 start_row = end_row - len(rows_to_write) + 1
                 ws_t.update(values=rows_to_write, range_name=f"A{start_row}:J{end_row}")
+
+            if added_sheet > 0 or updated_j_sheet > 0:
                 tag = " [New Sheet]" if is_new_sheet else ""
-                updated_sheets.append(f"{clean_name} (+{added_sheet}){tag}")
+                parts = []
+                if added_sheet > 0:
+                    parts.append(f"+{added_sheet}")
+                if updated_j_sheet > 0:
+                    parts.append(f"Adj:{updated_j_sheet}")
+                updated_sheets.append(f"{clean_name} ({', '.join(parts)}){tag}")
     finally:
         wb.close()
 
@@ -410,6 +438,7 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
 
     return {
         "added_rows": added_total,
+        "updated_col_j": updated_col_j_total,
         "skipped_duplicates": skipped_total,
         "sheets": updated_sheets,
     }
@@ -426,14 +455,10 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     log(f"[DEBUG] Incoming doc: chat_id={msg.chat_id} thread_id={msg.message_thread_id} file={doc_name}")
 
     if not is_allowed_chat(update):
-        log(f"[DEBUG] Ignored: expected chat_id={ALLOWED_CHAT_IDS}, thread_id={TARGET_THREAD_ID}")
         return
 
     if not doc or not (doc_name or "").lower().endswith((".xlsx", ".xls")):
-        log("[DEBUG] Ignored: not an Excel document")
         return
-
-    log(f"[DEBUG] Attempting get_file: bot_id={context.bot.id} file_id={doc.file_id} size={doc.file_size}")
 
     tg_file = None
     for attempt in range(3):
@@ -446,7 +471,6 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
                 await asyncio.sleep(1.5)
 
     if not tg_file:
-        log(f"[ERROR] Giving up on file_id={doc.file_id} after 3 attempts.")
         return
 
     buf = io.BytesIO()
@@ -458,7 +482,6 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     raw_bytes = buf.getvalue()
-    log(f"[DEBUG] Downloaded {len(raw_bytes)} bytes, processing...")
 
     async with EXCEL_LOCK:
         try:
@@ -471,12 +494,11 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"🫶 ကျေးဇူးပါ။\n"
-        f"   ဖုန်းပြုပြင် ဆရာဝန်ကြီးရေ: {sheets_summary}"
+        f"   အင်ဂျင်နီယာ: {sheets_summary}"
     )
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Unhandled error များကို Render Logs ထဲတွင်သာ ထုတ်ပြမည်"""
     log(f"[ERROR] Exception while handling update: {context.error}")
     traceback.print_exception(type(context.error), context.error, context.error.__traceback__)
 
@@ -503,7 +525,6 @@ application = None
 
 
 async def setup_webhook_with_retry(bot, url: str):
-    """Telegram API Timeout ဖြစ်ပါက Server မကျစေဘဲ အကြိမ်ကြိမ် ပြန်ချိတ်ပေးသည်"""
     for attempt in range(1, 11):
         try:
             await bot.set_webhook(url=url)
@@ -537,7 +558,6 @@ async def main():
         await application.run_polling()
         return
 
-    # Render port ကို အရင်ဖွင့်ထားမှ Timeout မဖြစ်ဘဲ Live ဖြစ်မည်
     aio_app = web.Application()
     aio_app.router.add_get("/", health_handler)
     aio_app.router.add_get("/health", health_handler)
