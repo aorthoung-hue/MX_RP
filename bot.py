@@ -9,7 +9,7 @@ import openpyxl
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
-from gspread_formatting import set_column_width
+from gspread_formatting import set_column_widths
 from aiohttp import web
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
@@ -274,9 +274,9 @@ def col_letter(n: int) -> str:
 
 
 def rebuild_summary_sheet(sh):
-    """Summary sheet ကို လ တစ်ခုစီအတွက် တန်းခွဲပြီး ပြန်လည်တည်ဆောက်"""
+    """Summary sheet ကို Batch request ဖြင့် API ခေါ်ဆိုမှု အနည်းဆုံးဖြစ်အောင် ပြန်လည်တည်ဆောက်"""
     all_sheets = sh.worksheets()
-    eng_sheets = [ws.title for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
+    eng_sheets = [ws for ws in all_sheets if ws.title.strip().lower() not in SKIP_SHEETS]
 
     try:
         summary_ws = sh.worksheet("Summary")
@@ -301,8 +301,8 @@ def rebuild_summary_sheet(sh):
 
     all_data_rows = []
 
-    for eng_name in eng_sheets:
-        ws_eng = sh.worksheet(eng_name)
+    for ws_eng in eng_sheets:
+        eng_name = ws_eng.title
         all_vals = ws_eng.get_all_values()
 
         months_in_sheet = set()
@@ -342,12 +342,11 @@ def rebuild_summary_sheet(sh):
         end_row = 1 + len(all_data_rows)
         summary_ws.update(values=all_data_rows, range_name=f"A2:AH{end_row}")
 
-    set_column_width(summary_ws, 'A', 160)
-    set_column_width(summary_ws, 'B', 90)
+    # Column အကျယ်အားလုံးကို Batch request ၁ ကြိမ်တည်းဖြင့် သတ်မှတ်မည် (429 Quota Error ကာကွယ်ရန်)
+    widths = [('A', 160), ('B', 90), ('AH', 90)]
     for i in range(3, 34):
-        letter = col_letter(i)
-        set_column_width(summary_ws, letter, 40)
-    set_column_width(summary_ws, 'AH', 90)
+        widths.append((col_letter(i), 40))
+    set_column_widths(summary_ws, widths)
 
 
 def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
@@ -361,6 +360,8 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
     updated_sheets = []
 
     try:
+        existing_titles = {w.title for w in sh.worksheets()}
+
         for raw_sheet_name in wb.sheetnames:
             clean_name = clean_sheet_title(raw_sheet_name)
             if not clean_name or clean_name.lower() in SKIP_SHEETS:
@@ -377,8 +378,9 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
                 log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: no valid rows extracted")
                 continue
 
-            is_new_sheet = clean_name not in [w.title for w in sh.worksheets()]
+            is_new_sheet = clean_name not in existing_titles
             ws_t = ensure_engineer_sheet(sh, clean_name)
+            existing_titles.add(clean_name)
 
             all_vals = ws_t.get_all_values()
             jobs_map = existing_jobs_map(all_vals)
