@@ -144,6 +144,8 @@ def existing_jobs_map(all_vals: list) -> dict:
 
 def read_sheet_rows_fast(ws) -> list:
     """openpyxl read_only ဖြင့် ဖတ်ပြီး အလွတ်တန်း ၁၀၀ ကျော်ပါက ချက်ချင်းရပ်ပေးသည်"""
+    if not hasattr(ws, "iter_rows"):
+        return []
     rows = []
     empty_streak = 0
     for row in ws.iter_rows(max_col=15, values_only=True):
@@ -365,6 +367,10 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
                 continue
 
             ws_xl = wb[raw_sheet_name]
+            if not hasattr(ws_xl, "iter_rows"):
+                log(f"[DEBUG] Sheet '{raw_sheet_name}' skipped: Chartsheet")
+                continue
+
             rows_list = read_sheet_rows_fast(ws_xl)
             extracted = extract_member_rows_from_list(rows_list)
             if not extracted:
@@ -388,7 +394,6 @@ def merge_excel_bytes_into_total(raw_bytes: bytes) -> dict:
 
                 if norm_job and norm_job in jobs_map:
                     existing_info = jobs_map[norm_job]
-                    # ရှိပြီးသား row ရဲ့ Column J ဗလာဖြစ်နေပြီး အသစ်ထဲမှာ Adjustment ပါလာရင် Update လုပ်မည်
                     if col_j_val and not existing_info["col_j"]:
                         col_j_updates.append({
                             "range": f"J{existing_info['row_num']}",
@@ -493,8 +498,8 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
 
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
-        f"🫶 ကျေးဇူးပါ။\n"
-        f"   အင်ဂျင်နီယာ: {sheets_summary}"
+        f"မှန်လှပါ🙏။\n"
+        f" ြီးမားမြင့်မြတ်လှစွာသော ရေမြေ့အရှင်သခင် ဖုန်းပြုပြင်ဆရာဝန်ကြီးရေ: {sheets_summary}"
     )
 
 
