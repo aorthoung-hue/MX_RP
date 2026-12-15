@@ -499,7 +499,7 @@ async def handle_excel_document(update: Update, context: ContextTypes.DEFAULT_TY
     sheets_summary = ", ".join(result["sheets"]) if result["sheets"] else "မရှိ"
     await msg.reply_text(
         f"မှန်လှပါ🙏။\n"
-        f" ြီးမားမြင့်မြတ်လှစွာသော ရေမြေ့အရှင်သခင် ဖုန်းပြုပြင်ဆရာဝန်ကြီးရေ: {sheets_summary}"
+        f"ကြီးမားမြင့်မြတ်လှစွာသော ရေမြေ့အရှင်သခင် ဖုန်းပြုပြင်ဆရာဝန်ကြီးရေ: {sheets_summary}"
     )
 
 
